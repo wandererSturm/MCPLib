@@ -78,6 +78,8 @@ private:
     bool m_fdMode = false;
     bool m_fdBitrateSwitch = false;
     QList<QCanBusFrame> m_buffer;
+    static constexpr int kMaxBuffered = 500;
+    qint64 m_awaitedId = -1; // the CAN ID waitForFrame is waiting on (-1: none); trimming keeps its frames
     QMap<QString, QTimer *> m_testerPresentTimers;
     QMap<QString, QTimer *> m_periodicTxTimers;      // raw periodic sends: handle "tx_N" -> timer
     QMap<QString, QJsonObject> m_periodicTxInfo;     // handle -> what it keeps sending (for status)

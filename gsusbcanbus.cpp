@@ -194,6 +194,7 @@ public:
 
     void requestStop() { m_stop.storeRelease(1); }
     void requestHealthReset() { m_resetHealth.storeRelease(1); } // the controller was restarted
+    void batchConsumed() { m_unconsumed.fetchAndAddRelease(-1); } // the receiving thread took one batch
     void enqueueSend(const QByteArray &bytes) {
         QMutexLocker lock(&m_txMutex);
         m_txQueue.enqueue(bytes);
@@ -216,8 +217,10 @@ public slots:
     // and the CAN error frames it reports all come out as signals.
     void run() {
         static constexpr int kBufSize = 128; // FD frame is 76B; leaves margin
-        static constexpr int kMaxBatch = 32; // caps memory/signal cost under a flood
-        static constexpr int kMaxReads = 256; // reads per round, whatever they were (error frames, echoes)
+        static constexpr int kMaxBatch = 256; // frames read per round before TX gets its turn again
+        static constexpr int kMaxReads = 512; // reads per round, whatever they were (error frames, echoes)
+        static constexpr int kMaxUnconsumed = 4; // batches the receiving thread hasn't taken yet
+        static constexpr int kMaxHeld = 8192; // frames held while it catches up; the oldest go beyond that
         static constexpr int kMaxTxTimeouts = 5; // ~0.5 s of the adapter not taking frames
         unsigned char buf[kBufSize];
         QElapsedTimer clock;
@@ -267,20 +270,24 @@ public slots:
                 }
             }
 
-            // Drain everything currently available in one pass and emit it as
-            // a single batch. An unterminated/floating CAN bus can make this
-            // device report a continuous stream of noise as "received"
-            // frames (confirmed against real hardware); emitting one Qt
-            // signal per frame in that situation floods the receiver's event
-            // queue and stalls the whole process, so frames are coalesced
-            // into a bounded batch instead.
-            QList<QByteArray> batch;
+            // Drain everything currently available and hand it over in
+            // batches. The adapter's own receive queue is small (candleLight:
+            // a few dozen frames), so this thread must never stop reading: an
+            // earlier version slept 100 ms whenever a batch filled up, which on
+            // a busy vehicle bus (1000s of frames/s) let the adapter drop most
+            // frames - an ECU's ISO-TP answer among them. Backpressure is
+            // applied here instead: while the receiving thread is behind,
+            // frames are held (bounded) and go over as one batch when it
+            // catches up, so a flood (e.g. an unterminated bus reading noise)
+            // can't grow its event queue without limit either.
+            QList<QByteArray> &batch = m_held;
+            int fresh = 0; // data frames read this round
             // Every read counts, not just the frames kept: a controller nobody
             // acknowledges reports an error frame (and a TX echo can't come)
             // on every retry - thousands a second - and a loop that only
             // counted data frames never ended, so Stop/close never got in.
             int reads = 0;
-            while (batch.size() < kMaxBatch && reads < kMaxReads && !m_stop.loadAcquire()) {
+            while (fresh < kMaxBatch && reads < kMaxReads && !m_stop.loadAcquire()) {
                 ++reads;
                 int rxlen = 0;
                 // timeout=0 means "wait forever" to libusb, so the drain
@@ -327,7 +334,10 @@ public slots:
                     continue;
                 }
                 batch.append(QByteArray(reinterpret_cast<const char *>(buf), rxlen));
+                ++fresh;
             }
+            if (batch.size() > kMaxHeld)
+                batch.erase(batch.begin(), batch.begin() + (batch.size() - kMaxHeld));
 
             // Frames sent but never confirmed: they aren't getting onto the bus.
             const bool stalled = m_health.stalled(clock.elapsed());
@@ -336,18 +346,13 @@ public slots:
                 emit confirmations(stalled, m_health.inFlight() + queued());
             }
 
-            if (reads >= kMaxReads)
-                QThread::msleep(5); // a flood of error frames/echoes: let the rest of the round (and Stop) in
-            if (batch.isEmpty()) continue;
+            if (reads >= kMaxReads && fresh == 0)
+                QThread::msleep(5); // a flood of error frames/echoes only: don't spin on them
+            if (batch.isEmpty() || m_unconsumed.loadAcquire() >= kMaxUnconsumed)
+                continue; // nothing new, or the receiving thread is behind: hold on to them
+            m_unconsumed.ref();
             emit frameReceived(batch);
-            // Hitting the cap means the device is sustaining a continuous
-            // flood (observed in practice from an unterminated/floating CAN
-            // bus reading ambient noise as traffic) - without a pause here,
-            // this thread would keep posting full batches back-to-back
-            // faster than the receiving thread's event queue can drain,
-            // growing unbounded and stalling the whole process.
-            if (batch.size() == kMaxBatch)
-                QThread::msleep(100);
+            batch.clear();
         }
     }
 
@@ -373,6 +378,8 @@ private:
     QQueue<QByteArray> m_txQueue;
     QAtomicInt m_stop{0};
     QAtomicInt m_resetHealth{0};
+    QAtomicInt m_unconsumed{0};
+    QList<QByteArray> m_held; // received frames not handed over yet (this thread only)
     GsUsbHealth m_health;
     bool m_reportedStall = false;
     int m_txTimeouts = 0;
@@ -680,6 +687,8 @@ void GsUsbCanBusDevice::report(const QString &text, QCanBusDevice::CanBusError k
 }
 
 void GsUsbCanBusDevice::onFrameBytesReceived(const QList<QByteArray> &batch) {
+    if (m_worker)
+        m_worker->batchConsumed();
     QList<QCanBusFrame> frames;
     frames.reserve(batch.size());
     for (const QByteArray &bytes : batch) {
