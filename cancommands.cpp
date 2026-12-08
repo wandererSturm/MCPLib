@@ -66,12 +66,34 @@ void CanManager::onFramesReceived() {
         emit wireFrame(false, f.frameId(), f.payload(), f.hasExtendedFrameFormat(),
                        f.hasFlexibleDataRateFormat(), f.hasBitrateSwitch());
     }
-    if (m_buffer.size() > 500)
-        m_buffer.erase(m_buffer.begin(), m_buffer.begin() + (m_buffer.size() - 500));
+    // Keep the newest kMaxBuffered - but never drop a frame on the ID a
+    // request is waiting for: on a busy bus hundreds of other frames can
+    // arrive between the answer and the next look at the buffer, and
+    // trimming the oldest used to throw the ECU's answer away with them.
+    if (m_buffer.size() > kMaxBuffered) {
+        int drop = m_buffer.size() - kMaxBuffered;
+        QList<QCanBusFrame> kept;
+        kept.reserve(m_buffer.size() - drop);
+        for (const QCanBusFrame &f : std::as_const(m_buffer)) {
+            if (drop > 0 && !(m_awaitedId >= 0 && f.frameId() == quint32(m_awaitedId))) {
+                --drop;
+                continue;
+            }
+            kept.append(f);
+        }
+        m_buffer = std::move(kept);
+    }
     emit frameAppended();
 }
 
 QCanBusFrame CanManager::waitForFrame(quint32 id, int timeoutMs, const std::function<bool(const QCanBusFrame &)> &pred) {
+    // The nested event loop below can run another request: restore its ID after.
+    const qint64 previousAwaited = m_awaitedId;
+    m_awaitedId = id;
+    struct Restore {
+        qint64 &slot, value;
+        ~Restore() { slot = value; }
+    } restore{m_awaitedId, previousAwaited};
     QDeadlineTimer deadline(timeoutMs);
     while (!deadline.hasExpired()) {
         for (int i = 0; i < m_buffer.size(); ++i) {
@@ -411,6 +433,10 @@ QJsonObject CanManager::sendUdsRequest(qint64 txIdIn, qint64 rxIdIn, const QByte
             ? QString("sent on 0x%1 to ECU 0x%2, listening on 0x%3")
                   .arg(txId, 0, 16).arg(ext, 2, 16, QChar('0')).arg(rxId, 0, 16)
             : QString("sent on 0x%1, listening on 0x%2").arg(txId, 0, 16).arg(rxId, 0, 16);
+
+        // Whatever is still buffered on rxId answered an earlier request (one
+        // that timed out, say): it must not be taken for this one's answer.
+        m_buffer.removeIf([rxId](const QCanBusFrame &f) { return f.frameId() == rxId; });
 
         if (!sendIsoTp(txId, rxId, payload, ext))
             return udsTextResult(withFault(QString("failed to send request: no flow control from the ECU (%1)").arg(route)), true);
